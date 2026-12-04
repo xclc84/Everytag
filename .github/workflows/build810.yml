@@ -22,19 +22,14 @@ jobs:
           chmod +x nrfutil
           sudo mv nrfutil /usr/local/bin/
           nrfutil install sdk-manager
-          nrfutil sdk-manager install v2.8.0
+          nrfutil sdk-manager install --install-dir "$HOME/ncs" v2.8.0
 
-      - name: Patch RC Clock and LDO Config
+      - name: Patch RC Clock and LDO Overlay
         working-directory: Everytag
         run: |
-          grep -q "CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y" prj-lowpower.conf || cat << 'EOF' >> prj-lowpower.conf
-
-          CONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
-          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y
-          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
-          CONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y
-          CONFIG_BOARD_ENABLE_DCDC=n
-          EOF
+          sed -i '/CONFIG_BOARD_ENABLE_DCDC/d' prj-lowpower.conf
+          sed -i '/CONFIG_CLOCK_CONTROL_NRF_K32SRC_/d' prj-lowpower.conf
+          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\n" >> prj-lowpower.conf
 
           cat << 'EOF' > round810.overlay
           #include <zephyr/dt-bindings/regulator/nrf5x.h>
@@ -47,18 +42,21 @@ jobs:
       - name: Build Firmware
         run: |
           APP_DIR="${GITHUB_WORKSPACE}/Everytag"
-          SDK_DIR=$(find "$HOME/ncs" -maxdepth 2 -name "zephyr" -type d | head -n 1 | xargs dirname)
-          cd "$SDK_DIR"
-          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 -- \
-            west build -s "$APP_DIR" -b kkm_p1/nrf52810 -d "$APP_DIR/build-810" --pristine --no-sysbuild -- \
+          SDK_DIR="$HOME/ncs/v2.8.0"
+          if [ ! -d "$SDK_DIR" ]; then
+            SDK_DIR=$(find "$HOME/ncs" -maxdepth 2 -name "zephyr" -type d | head -n 1 | xargs dirname)
+          fi
+
+          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 --chdir "$SDK_DIR" -- \
+            west build -p always -s "$APP_DIR" -b kkm_p1/nrf52810 -d "$APP_DIR/build-810" --no-sysbuild -- \
               -DBOARD_ROOT="$APP_DIR" \
-              -DCONF_FILE=prj-lowpower.conf \
-              -DDTC_OVERLAY_FILE=round810.overlay || \
-          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 -- \
-            west build -s "$APP_DIR" -b kkm_p1_nrf52810 -d "$APP_DIR/build-810" --pristine --no-sysbuild -- \
+              -DCONF_FILE="$APP_DIR/prj-lowpower.conf" \
+              -DDTC_OVERLAY_FILE="$APP_DIR/round810.overlay" || \
+          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 --chdir "$SDK_DIR" -- \
+            west build -p always -s "$APP_DIR" -b kkm_p1_nrf52810 -d "$APP_DIR/build-810" --no-sysbuild -- \
               -DBOARD_ROOT="$APP_DIR" \
-              -DCONF_FILE=prj-lowpower.conf \
-              -DDTC_OVERLAY_FILE=round810.overlay
+              -DCONF_FILE="$APP_DIR/prj-lowpower.conf" \
+              -DDTC_OVERLAY_FILE="$APP_DIR/round810.overlay"
 
       - name: Upload Hex
         uses: actions/upload-artifact@v4
