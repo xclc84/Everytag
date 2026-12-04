@@ -36,6 +36,10 @@ jobs:
           sed -i 's/#define USE_LIS2DW12/\/\/#define USE_LIS2DW12/g' src/myboards.h || true
           sed -i 's/#define HAS_I2C_KXTJ3/\/\/#define HAS_I2C_KXTJ3/g' src/myboards.h || true
           sed -i 's/#define USE_BUTTON/\/\/#define USE_BUTTON/g' src/myboards.h || true
+          sed -i 's/#define BATTERY_UVLO_SHUTDOWN/\/\/#define BATTERY_UVLO_SHUTDOWN/g' src/myboards.h || true
+
+          sed -i '/^flagAirtag =/d' src/settings.c
+          sed -i 's/int flagAirtag = 0;/int flagAirtag = 1;/g' src/settings.c
           sed -i 's/int multPeriod = 2;/int multPeriod = 1;/g' src/settings.c
 
           printf '%s\n' \
