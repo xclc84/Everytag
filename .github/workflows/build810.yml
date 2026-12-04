@@ -24,19 +24,26 @@ jobs:
           nrfutil install sdk-manager
           nrfutil sdk-manager install --install-dir "$HOME/ncs" v2.8.0
 
-      - name: Patch RC Clock, Clean Hardware and Hardcode Key
+      - name: Patch RC Clock, Disable LED and Hardcode Key
         working-directory: Everytag
         run: |
           sed -i '/CONFIG_BOARD_ENABLE_DCDC/d' prj-lowpower.conf
           sed -i '/CONFIG_CLOCK_CONTROL_NRF_K32SRC_/d' prj-lowpower.conf
           sed -i '/CONFIG_I2C=/d' prj-lowpower.conf
-          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\n" >> prj-lowpower.conf
+          sed -i '/CONFIG_SERIAL=/d' prj-lowpower.conf
+          sed -i '/CONFIG_CONSOLE=/d' prj-lowpower.conf
+          sed -i '/CONFIG_UART_CONSOLE=/d' prj-lowpower.conf
+          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\nCONFIG_SERIAL=n\nCONFIG_CONSOLE=n\nCONFIG_UART_CONSOLE=n\n" >> prj-lowpower.conf
 
           sed -i 's/#define USE_ACCELEROMETER/\/\/#define USE_ACCELEROMETER/g' src/myboards.h || true
           sed -i 's/#define USE_LIS2DW12/\/\/#define USE_LIS2DW12/g' src/myboards.h || true
           sed -i 's/#define HAS_I2C_KXTJ3/\/\/#define HAS_I2C_KXTJ3/g' src/myboards.h || true
           sed -i 's/#define USE_BUTTON/\/\/#define USE_BUTTON/g' src/myboards.h || true
+          sed -i 's/#define HAS_LED1_SWITCH/\/\/#define HAS_LED1_SWITCH/g' src/myboards.h || true
+          sed -i 's/#define USE_BQ25121A/\/\/#define USE_BQ25121A/g' src/myboards.h || true
           sed -i 's/#define BATTERY_UVLO_SHUTDOWN/\/\/#define BATTERY_UVLO_SHUTDOWN/g' src/myboards.h || true
+
+          sed -i 's/void blink_led(int num, int fast) {/void blink_led(int num, int fast) { return;/g' src/main.c
 
           sed -i '/^flagAirtag =/d' src/settings.c
           sed -i 's/int flagAirtag = 0;/int flagAirtag = 1;/g' src/settings.c
@@ -52,6 +59,9 @@ jobs:
             '#include <zephyr/dt-bindings/regulator/nrf5x.h>' \
             '&reg {' \
             '    regulator-initial-mode = <NRF5X_REG_MODE_LDO>;' \
+            '};' \
+            '&uart0 {' \
+            '    status = "disabled";' \
             '};' > round810.overlay
 
       - name: Build Firmware
