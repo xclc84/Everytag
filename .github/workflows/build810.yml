@@ -1,0 +1,26 @@
+name: Build Round 810 Everytag
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: nordicsemi/nrfconnect-sdk:v2.8.0
+    steps:
+      - name: Checkout Everytag
+        uses: actions/checkout@v4
+
+      - name: Build Firmware
+        run: |
+          west build -b kkm_p1_nrf52810 -d build-810 --pristine --no-sysbuild -- \
+            -DBOARD_ROOT=${GITHUB_WORKSPACE} \
+            -DCONF_FILE=prj-lowpower.conf \
+            -DDTC_OVERLAY_FILE=round810.overlay
+
+      - name: Upload Hex
+        uses: actions/upload-artifact@v4
+        with:
+          name: round810-everytag-hex
+          path: build-810/zephyr/zephyr.hex
