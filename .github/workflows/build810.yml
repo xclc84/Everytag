@@ -24,20 +24,30 @@ jobs:
           nrfutil install sdk-manager
           nrfutil sdk-manager install --install-dir "$HOME/ncs" v2.8.0
 
-      - name: Patch RC Clock and LDO Overlay
+      - name: Patch RC Clock, Clean Hardware and Hardcode Key
         working-directory: Everytag
         run: |
           sed -i '/CONFIG_BOARD_ENABLE_DCDC/d' prj-lowpower.conf
           sed -i '/CONFIG_CLOCK_CONTROL_NRF_K32SRC_/d' prj-lowpower.conf
-          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\n" >> prj-lowpower.conf
+          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\nCONFIG_I2C=n\n" >> prj-lowpower.conf
 
-          cat << 'EOF' > round810.overlay
-          #include <zephyr/dt-bindings/regulator/nrf5x.h>
+          sed -i 's/#define USE_ACCELEROMETER/\/\/#define USE_ACCELEROMETER/g' myboards.h
+          sed -i 's/#define USE_LIS2DW12/\/\/#define USE_LIS2DW12/g' myboards.h
+          sed -i 's/#define HAS_I2C_KXTJ3/\/\/#define HAS_I2C_KXTJ3/g' myboards.h
+          sed -i 's/#define USE_BUTTON/\/\/#define USE_BUTTON/g' myboards.h
+          sed -i 's/int multPeriod = 2;/int multPeriod = 1;/g' src/settings.c
 
-          &reg {
-              regulator-initial-mode = <NRF5X_REG_MODE_LDO>;
-          };
-          EOF
+          printf '%s\n' \
+            'unsigned char default_airtag_key[1][28] = {{' \
+            '    0x5a, 0x80, 0xc2, 0xf7, 0x0e, 0xd2, 0xdc, 0x02, 0xef, 0xd8, 0xf2, 0x11, 0xb6, 0xc2, 0x96, 0xf4, 0x5d, 0xe0, 0xae, 0x21, 0x2d, 0xb2, 0xe7, 0x40, 0x58, 0x00, 0x17, 0x8e' \
+            '}};' \
+            'unsigned char default_fmdn_key[20] = { 0 };' > src/public_keys.h
+
+          printf '%s\n' \
+            '#include <zephyr/dt-bindings/regulator/nrf5x.h>' \
+            '&reg {' \
+            '    regulator-initial-mode = <NRF5X_REG_MODE_LDO>;' \
+            '};' > round810.overlay
 
       - name: Build Firmware
         run: |
@@ -47,11 +57,6 @@ jobs:
             SDK_DIR=$(find "$HOME/ncs" -maxdepth 2 -name "zephyr" -type d | head -n 1 | xargs dirname)
           fi
 
-          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 --chdir "$SDK_DIR" -- \
-            west build -p always -s "$APP_DIR" -b kkm_p1/nrf52810 -d "$APP_DIR/build-810" --no-sysbuild -- \
-              -DBOARD_ROOT="$APP_DIR" \
-              -DCONF_FILE="$APP_DIR/prj-lowpower.conf" \
-              -DDTC_OVERLAY_FILE="$APP_DIR/round810.overlay" || \
           nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 --chdir "$SDK_DIR" -- \
             west build -p always -s "$APP_DIR" -b kkm_p1_nrf52810 -d "$APP_DIR/build-810" --no-sysbuild -- \
               -DBOARD_ROOT="$APP_DIR" \
