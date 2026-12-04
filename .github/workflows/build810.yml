@@ -6,21 +6,62 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container:
-      image: nordicsemi/nrfconnect-sdk:v2.8.0
     steps:
+      - name: Free Cloud Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
       - name: Checkout Everytag
         uses: actions/checkout@v4
+        with:
+          path: Everytag
+
+      - name: Install nRF Connect SDK v2.8.0
+        run: |
+          curl -fL https://files.nordicsemi.com/artifactory/swtools/external/nrfutil/executables/x86_64-unknown-linux-gnu/nrfutil -o nrfutil
+          chmod +x nrfutil
+          sudo mv nrfutil /usr/local/bin/
+          nrfutil install sdk-manager
+          nrfutil sdk-manager install v2.8.0
+
+      - name: Patch RC Clock and LDO Config
+        working-directory: Everytag
+        run: |
+          grep -q "CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y" prj-lowpower.conf || cat << 'EOF' >> prj-lowpower.conf
+
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_XTAL=n
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y
+          CONFIG_BOARD_ENABLE_DCDC=n
+          EOF
+
+          cat << 'EOF' > round810.overlay
+          #include <zephyr/dt-bindings/regulator/nrf5x.h>
+
+          &reg {
+              regulator-initial-mode = <NRF5X_REG_MODE_LDO>;
+          };
+          EOF
 
       - name: Build Firmware
         run: |
-          west build -b kkm_p1_nrf52810 -d build-810 --pristine --no-sysbuild -- \
-            -DBOARD_ROOT=${GITHUB_WORKSPACE} \
-            -DCONF_FILE=prj-lowpower.conf \
-            -DDTC_OVERLAY_FILE=round810.overlay
+          APP_DIR="${GITHUB_WORKSPACE}/Everytag"
+          SDK_DIR=$(find "$HOME/ncs" -maxdepth 2 -name "zephyr" -type d | head -n 1 | xargs dirname)
+          cd "$SDK_DIR"
+          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 -- \
+            west build -s "$APP_DIR" -b kkm_p1/nrf52810 -d "$APP_DIR/build-810" --pristine --no-sysbuild -- \
+              -DBOARD_ROOT="$APP_DIR" \
+              -DCONF_FILE=prj-lowpower.conf \
+              -DDTC_OVERLAY_FILE=round810.overlay || \
+          nrfutil sdk-manager toolchain launch --ncs-version v2.8.0 -- \
+            west build -s "$APP_DIR" -b kkm_p1_nrf52810 -d "$APP_DIR/build-810" --pristine --no-sysbuild -- \
+              -DBOARD_ROOT="$APP_DIR" \
+              -DCONF_FILE=prj-lowpower.conf \
+              -DDTC_OVERLAY_FILE=round810.overlay
 
       - name: Upload Hex
         uses: actions/upload-artifact@v4
         with:
           name: round810-everytag-hex
-          path: build-810/zephyr/zephyr.hex
+          path: Everytag/build-810/zephyr/zephyr.hex
