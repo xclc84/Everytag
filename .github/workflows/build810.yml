@@ -24,27 +24,87 @@ jobs:
           nrfutil install sdk-manager
           nrfutil sdk-manager install --install-dir "$HOME/ncs" v2.8.0
 
-      - name: Patch RC Clock, Disable LED and Hardcode Key
+      - name: Patch RC Clock, Disable All LEDs/GPIOs and Hardcode Key
         working-directory: Everytag
         run: |
+          # 1. 彻底关闭板级默认开启的 DCDC、PinReset 与外设供电开关
+          grep -rl "BOARD_ENABLE_DCDC" boards/ | xargs -r sed -i '/BOARD_ENABLE_DCDC/,+2 s/default y/default n/g; s/CONFIG_BOARD_ENABLE_DCDC=y/CONFIG_BOARD_ENABLE_DCDC=n/g' || true
+          grep -rl "GPIO_AS_PINRESET" boards/ | xargs -r sed -i '/GPIO_AS_PINRESET/,+2 s/default y/default n/g; s/CONFIG_GPIO_AS_PINRESET=y/CONFIG_GPIO_AS_PINRESET=n/g' || true
+          find boards -name "*kkm_p1*" -exec sed -i '/regulator-boot-on/d' {} + || true
+
+          # 2. 配置内部 RC 低速时钟，显式关闭 I2C / SPI / ADC / 串口（不能只用 /d 删除）
           sed -i '/CONFIG_BOARD_ENABLE_DCDC/d' prj-lowpower.conf
           sed -i '/CONFIG_CLOCK_CONTROL_NRF_K32SRC_/d' prj-lowpower.conf
           sed -i '/CONFIG_I2C=/d' prj-lowpower.conf
+          sed -i '/CONFIG_SPI=/d' prj-lowpower.conf
+          sed -i '/CONFIG_ADC=/d' prj-lowpower.conf
           sed -i '/CONFIG_SERIAL=/d' prj-lowpower.conf
           sed -i '/CONFIG_CONSOLE=/d' prj-lowpower.conf
           sed -i '/CONFIG_UART_CONSOLE=/d' prj-lowpower.conf
-          printf "\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y\nCONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y\nCONFIG_SERIAL=n\nCONFIG_CONSOLE=n\nCONFIG_UART_CONSOLE=n\n" >> prj-lowpower.conf
+          cat << 'EOF' >> prj-lowpower.conf
 
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC=y
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_RC_CALIBRATION=y
+          CONFIG_CLOCK_CONTROL_NRF_K32SRC_500PPM=y
+          CONFIG_I2C=n
+          CONFIG_SPI=n
+          CONFIG_ADC=n
+          CONFIG_SERIAL=n
+          CONFIG_CONSOLE=n
+          CONFIG_UART_CONSOLE=n
+          EOF
+
+          # 3. 注释板级外设宏
           sed -i 's/#define USE_ACCELEROMETER/\/\/#define USE_ACCELEROMETER/g' src/myboards.h || true
           sed -i 's/#define USE_LIS2DW12/\/\/#define USE_LIS2DW12/g' src/myboards.h || true
           sed -i 's/#define HAS_I2C_KXTJ3/\/\/#define HAS_I2C_KXTJ3/g' src/myboards.h || true
           sed -i 's/#define USE_BUTTON/\/\/#define USE_BUTTON/g' src/myboards.h || true
+          sed -i 's/#define USE_LED/\/\/#define USE_LED/g' src/myboards.h || true
           sed -i 's/#define HAS_LED1_SWITCH/\/\/#define HAS_LED1_SWITCH/g' src/myboards.h || true
           sed -i 's/#define USE_BQ25121A/\/\/#define USE_BQ25121A/g' src/myboards.h || true
           sed -i 's/#define BATTERY_UVLO_SHUTDOWN/\/\/#define BATTERY_UVLO_SHUTDOWN/g' src/myboards.h || true
 
-          sed -i 's/void blink_led(int num, int fast) {/void blink_led(int num, int fast) { return;/g' src/main.c
+          # 4. 拦截 main.c 所有 GPIO 操作并将全部 32 个引脚强制置为高阻断开态 (High-Z)
+          python3 - << 'PYEOF'
+          import pathlib, re
 
+          p = pathlib.Path("src/main.c")
+          code = p.read_text(encoding="utf-8")
+
+          hiz_header = """#include <zephyr/init.h>
+          #include <zephyr/drivers/gpio.h>
+          #include <hal/nrf_gpio.h>
+
+          static int round810_force_all_gpio_hiz(void) {
+              for (uint32_t pin = 0; pin < 32U; pin++) {
+                  nrf_gpio_cfg_default(pin);
+              }
+              return 0;
+          }
+          SYS_INIT(round810_force_all_gpio_hiz, APPLICATION, 99);
+
+          #undef gpio_pin_configure_dt
+          #define gpio_pin_configure_dt(spec, flags) ((void)(spec), (void)(flags), round810_force_all_gpio_hiz())
+          #undef gpio_pin_set_dt
+          #define gpio_pin_set_dt(spec, val) ((void)(spec), (void)(val), round810_force_all_gpio_hiz())
+          #undef gpio_pin_toggle_dt
+          #define gpio_pin_toggle_dt(spec) ((void)(spec), round810_force_all_gpio_hiz())
+          #undef gpio_pin_configure
+          #define gpio_pin_configure(port, pin, flags) ((void)(port), (void)(pin), (void)(flags), round810_force_all_gpio_hiz())
+          #undef gpio_pin_set
+          #define gpio_pin_set(port, pin, val) ((void)(port), (void)(pin), (void)(val), round810_force_all_gpio_hiz())
+          """
+
+          code = re.sub(
+              r'(void\s+blink_led\s*\([^)]*\)\s*\{)',
+              r'\1 (void)num; (void)fast; round810_force_all_gpio_hiz(); return;',
+              code,
+              count=1
+          )
+          p.write_text(hiz_header + "\n" + code, encoding="utf-8")
+          PYEOF
+
+          # 5. 默认启用 AirTag 模式与写入 28 字节广播公钥
           sed -i '/^flagAirtag =/d' src/settings.c
           sed -i 's/int flagAirtag = 0;/int flagAirtag = 1;/g' src/settings.c
           sed -i 's/int multPeriod = 2;/int multPeriod = 1;/g' src/settings.c
@@ -55,14 +115,34 @@ jobs:
             '}};' \
             'unsigned char default_fmdn_key[20] = { 0 };' > src/public_keys.h
 
-          printf '%s\n' \
-            '#include <zephyr/dt-bindings/regulator/nrf5x.h>' \
-            '&reg {' \
-            '    regulator-initial-mode = <NRF5X_REG_MODE_LDO>;' \
-            '};' \
-            '&uart0 {' \
-            '    status = "disabled";' \
-            '};' > round810.overlay
+          # 6. 设备树覆盖：强制 LDO 模式，禁用 PinReset 及所有外部总线引脚
+          cat << 'EOF' > round810.overlay
+          #include <zephyr/dt-bindings/regulator/nrf5x.h>
+
+          &reg {
+              regulator-initial-mode = <NRF5X_REG_MODE_LDO>;
+          };
+
+          &uicr {
+              /delete-property/ gpio-as-nreset;
+          };
+
+          &uart0 {
+              status = "disabled";
+          };
+
+          &i2c0 {
+              status = "disabled";
+          };
+
+          &spi0 {
+              status = "disabled";
+          };
+
+          &adc {
+              status = "disabled";
+          };
+          EOF
 
       - name: Build Firmware
         run: |
