@@ -102,16 +102,26 @@ jobs:
           p.write_text(hiz_header + "\n" + code, encoding="utf-8")
           PYEOF
 
-          # 5. 默认启用 AirTag 模式与写入 28 字节广播公钥
+          # 5. 默认启用 AirTag 模式并将 Base64 公钥自动解码写入 28 字节数组
           sed -i '/^flagAirtag =/d' src/settings.c
           sed -i 's/int flagAirtag = 0;/int flagAirtag = 1;/g' src/settings.c
           sed -i 's/int multPeriod = 2;/int multPeriod = 1;/g' src/settings.c
 
-          printf '%s\n' \
-            'unsigned char default_airtag_key[1][28] = {{' \
-            '    0x5a, 0x80, 0xc2, 0xf7, 0x0e, 0xd2, 0xdc, 0x02, 0xef, 0xd8, 0xf2, 0x11, 0xb6, 0xc2, 0x96, 0xf4, 0x5d, 0xe0, 0xae, 0x21, 0x2d, 0xb2, 0xe7, 0x40, 0x58, 0x00, 0x17, 0x8e' \
-            '}};' \
-            'unsigned char default_fmdn_key[20] = { 0 };' > src/public_keys.h
+          python3 - << 'PYEOF'
+          import base64, pathlib
+
+          raw = base64.b64decode("WoDC9w7S3ALv2PIRtsKW9F3griEtsudAWAAXjg==")
+          assert len(raw) == 28, f"Expected 28 bytes, got {len(raw)}"
+          hex_bytes = ", ".join(f"0x{b:02x}" for b in raw)
+          content = (
+              "unsigned char default_airtag_key[1][28] = {{\n"
+              f"    {hex_bytes}\n"
+              "}};\n"
+              "unsigned char default_fmdn_key[20] = { 0 };\n"
+          )
+          pathlib.Path("src/public_keys.h").write_text(content, encoding="utf-8")
+          print("Wrote public_keys.h:", content)
+          PYEOF
 
           # 6. 设备树覆盖：强制 LDO 模式，禁用 PinReset 及外部串口/I2C/SPI引脚
           cat << 'EOF' > round810.overlay
