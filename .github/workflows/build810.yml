@@ -24,7 +24,7 @@ jobs:
           nrfutil install sdk-manager
           nrfutil sdk-manager install --install-dir "$HOME/ncs" v2.8.0
 
-      - name: Patch RC Clock, Disable All LEDs/GPIOs and Hardcode Key
+      - name: Patch RC Clock, Disable All LEDs/GPIOs and Hardcode 8 Rotating Keys
         working-directory: Everytag
         run: |
           # 1. 关闭板级默认开启的 DCDC、PinReset 与外设供电开关
@@ -102,7 +102,7 @@ jobs:
           p.write_text(hiz_header + "\n" + code, encoding="utf-8")
           PYEOF
 
-          # 5. 默认启用 AirTag 模式并将 Base64 公钥自动解码写入 28 字节数组
+          # 5. 默认启用 AirTag 多密钥轮换模式（每 10 分钟切换下一把公钥，共 8 把）
           sed -i '/^flagAirtag =/d' src/settings.c
           sed -i 's/int flagAirtag = 0;/int flagAirtag = 1;/g' src/settings.c
           sed -i 's/int multPeriod = 2;/int multPeriod = 1;/g' src/settings.c
@@ -110,17 +110,33 @@ jobs:
           python3 - << 'PYEOF'
           import base64, pathlib
 
-          raw = base64.b64decode("WoDC9w7S3ALv2PIRtsKW9F3griEtsudAWAAXjg==")
-          assert len(raw) == 28, f"Expected 28 bytes, got {len(raw)}"
-          hex_bytes = ", ".join(f"0x{b:02x}" for b in raw)
+          KEYS_B64 = [
+              "WoDC9w7S3ALv2PIRtsKW9F3griEtsudAWAAXjg==",
+              "iooGMsl4kkkXp1JcRNOtEvbTWuIa63ilVTXj8g==",
+              "dqkSBEqM5B5yIH9+qR0aRszWsZ1e1t4EpwYEHA==",
+              "84SMc9m15iFeIOkpSRVk5nSRWtHMaK0vb415BQ==",
+              "/ThGqIW2l9Tiw/eL9S5wp5dBShyRLwBXkNgWYA==",
+              "xhQKeQ9XrPUqgN75sf2yiybak0+UPgbozgbZYQ==",
+              "XTUaTGnSH+wds5r5ktrSb6SOINlvpdbPd0eqjQ==",
+              "jtjItQSFRGbeEa9CIG5ItEb9R+93f5He8ehhUQ==",
+          ]
+
+          rows = []
+          for b64 in KEYS_B64:
+              raw = base64.b64decode(b64.strip())
+              assert len(raw) == 28, f"Expected 28 bytes, got {len(raw)}"
+              hex_bytes = ", ".join(f"0x{b:02x}" for b in raw)
+              rows.append(f"    {{ {hex_bytes} }}")
+
+          n = len(rows)
           content = (
-              "unsigned char default_airtag_key[1][28] = {{\n"
-              f"    {hex_bytes}\n"
-              "}};\n"
+              f"unsigned char default_airtag_key[{n}][28] = {{\n"
+              + ",\n".join(rows)
+              + "\n};\n"
               "unsigned char default_fmdn_key[20] = { 0 };\n"
           )
           pathlib.Path("src/public_keys.h").write_text(content, encoding="utf-8")
-          print("Wrote public_keys.h:", content)
+          print(f"Wrote {n} rotating keys to src/public_keys.h")
           PYEOF
 
           # 6. 设备树覆盖：强制 LDO 模式，禁用 PinReset 及外部串口/I2C/SPI引脚
