@@ -1,0 +1,235 @@
+name: Build CAT01 HeyStack-nRF52810 (8-Keys 1s-Adv)
+
+on:
+  workflow_dispatch:
+    inputs:
+      adv_interval_ms:
+        description: "蓝牙广播间隔 (毫秒，默认 1000ms = 1秒)"
+        required: true
+        default: "1000"
+      rotation_interval_sec:
+        description: "公钥自动轮换间隔 (秒，默认 600s = 10分钟)"
+        required: true
+        default: "600"
+
+jobs:
+  build-nrf52810:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 1. 检出当前仓库
+        uses: actions/checkout@v4
+
+      - name: 2. 安装编译与 HEX 合并工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            curl unzip bzip2 git make srecord xxd \
+            gcc-arm-none-eabi binutils-arm-none-eabi python3
+
+      - name: 3. 准备 pix/heystack-nrf5x 源码
+        run: |
+          if [ -f "nrf52810/armgcc/Makefile" ]; then
+            echo "检测到当前仓库已是 heystack-nrf5x，直接就地构建"
+            ln -sfn "$GITHUB_WORKSPACE" /tmp/heystack
+          else
+            echo "自动拉取最新 pix/heystack-nrf5x 源码..."
+            git clone --depth 1 https://github.com/pix/heystack-nrf5x.git /tmp/heystack
+          fi
+
+      - name: 4. 缓存 Nordic SDK 15.3.0 与交叉工具链
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: /tmp/nrf-sdk-cache
+          key: nrf5-sdk-15.3.0-gcc6-v1
+
+      - name: 5. 下载并挂载 nRF5 SDK 15.3.0 与 ARM GCC
+        run: |
+          mkdir -p /tmp/nrf-sdk-cache
+          if [ ! -d "/tmp/nrf-sdk-cache/nRF5_SDK_15.3.0_59ac345/components" ]; then
+            echo "正在下载 nRF5_SDK_15.3.0_59ac345.zip ..."
+            curl -fL --retry 3 -o /tmp/sdk.zip \
+              "https://nsscprodmedia.blob.core.windows.net/prod/software-and-other-downloads/sdks/nrf5/binaries/nrf5sdk153059ac345.zip" \
+            || curl -fL --retry 3 -o /tmp/sdk.zip \
+              "https://developer.nordicsemi.com/nRF5_SDK/nRF5_SDK_v15.x.x/nRF5_SDK_15.3.0_59ac345.zip"
+
+            mkdir -p /tmp/sdk_extract
+            unzip -q /tmp/sdk.zip -d /tmp/sdk_extract
+            if [ -d "/tmp/sdk_extract/nRF5_SDK_15.3.0_59ac345" ]; then
+              mv /tmp/sdk_extract/nRF5_SDK_15.3.0_59ac345 /tmp/nrf-sdk-cache/
+            else
+              mv /tmp/sdk_extract /tmp/nrf-sdk-cache/nRF5_SDK_15.3.0_59ac345
+            fi
+            rm -rf /tmp/sdk.zip /tmp/sdk_extract
+          fi
+
+          if [ ! -x "/tmp/nrf-sdk-cache/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc" ]; then
+            echo "正在下载 gcc-arm-none-eabi-6-2017-q2-update ..."
+            if curl -fL --retry 3 -o /tmp/gcc.tar.bz2 \
+              "https://developer.arm.com/-/media/Files/downloads/gnu-rm/6-2017q2/gcc-arm-none-eabi-6-2017-q2-update-linux.tar.bz2"; then
+              tar -xjf /tmp/gcc.tar.bz2 -C /tmp/nrf-sdk-cache/
+              rm -f /tmp/gcc.tar.bz2
+            fi
+          fi
+
+          mkdir -p /tmp/heystack/nrf-sdk
+          ln -sfn /tmp/nrf-sdk-cache/nRF5_SDK_15.3.0_59ac345 /tmp/heystack/nrf-sdk/nRF5_SDK_15.3.0_59ac345
+          if [ -d "/tmp/nrf-sdk-cache/gcc-arm-none-eabi-6-2017-q2-update" ]; then
+            ln -sfn /tmp/nrf-sdk-cache/gcc-arm-none-eabi-6-2017-q2-update /tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update
+          fi
+
+      - name: 6. 解析并校验 CAT01 八把公钥与广播 MAC
+        env:
+          CAT01_KEYS_SECRET: ${{ secrets.CAT01_KEYS }}
+          WORKSPACE_DIR: ${{ github.workspace }}
+        run: |
+          python3 - << 'PYEOF'
+          import os, re, glob, base64, struct, pathlib
+
+          raw_text = os.environ.get("CAT01_KEYS_SECRET", "").strip()
+          ws = pathlib.Path(os.environ["WORKSPACE_DIR"])
+
+          if not raw_text:
+              all_file = list(ws.rglob("CAT01_ALL.keys"))
+              if all_file:
+                  raw_text = all_file[0].read_text(encoding="utf-8", errors="ignore")
+              else:
+                  part_files = sorted(ws.rglob("CAT01_0*.keys"))
+                  raw_text = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in part_files)
+
+          if not raw_text:
+              raise SystemExit(
+                  "❌ 未找到密钥！请在 GitHub 仓库 Settings -> Secrets -> Actions 中新建名为 CAT01_KEYS 的 Secret，"
+                  "并粘贴 CAT01_ALL.keys 的全部内容（或将 CAT01_ALL.keys 上传到仓库目录）。"
+              )
+
+          b64_list = re.findall(r"Advertisement\s+key:\s*([A-Za-z0-9+/=]+)", raw_text)
+          pub_keys = []
+          for b64 in b64_list:
+              raw = base64.b64decode(b64)
+              if len(raw) != 28:
+                  raise SystemExit(f"❌ 公钥长度异常（期望 28 字节，实际 {len(raw)} 字节）: {b64}")
+              if raw not in pub_keys:
+                  pub_keys.append(raw)
+
+          if len(pub_keys) != 8:
+              raise SystemExit(f"❌ 解析出 {len(pub_keys)} 把不重复公钥，期望严格为 8 把，请检查粘贴的 .keys 内容！")
+
+          expected_esp32_macs = [
+              "DA:80:C2:F7:0E:D2", "CA:8A:06:32:C9:78", "F6:A9:12:04:4A:8C", "F3:84:8C:73:D9:B5",
+              "FD:38:46:A8:85:B6", "C6:14:0A:79:0F:57", "DD:35:1A:4C:69:D2", "CE:D8:C8:B5:04:85",
+          ]
+
+          print("=== CAT01 8 把轮换公钥核对表 ===")
+          derived_macs = []
+          for idx, k in enumerate(pub_keys, 1):
+              mac = ":".join(f"{x:02X}" for x in [(k[0] & 0x3F) | 0xC0, *k[1:6]])
+              derived_macs.append(mac)
+              match_tag = "✅ 匹配 ESP32" if mac in expected_esp32_macs else "ℹ️ 自定义新钥"
+              print(f"  CAT01-{idx}: MAC = {mac} | AdvKey = {base64.b64encode(k).decode()} ({match_tag})")
+
+          out_dir = pathlib.Path("/tmp/cat01_keys")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          raw_concat = b"".join(pub_keys)
+          (out_dir / "cat01_raw_224.bin").write_bytes(raw_concat)
+          (out_dir / "CAT01_8_NRF_keyfile").write_bytes(struct.pack("B", len(pub_keys)) + raw_concat)
+          (out_dir / "CAT01_MAC_LIST.txt").write_text(",".join(derived_macs) + "\n", encoding="utf-8")
+          PYEOF
+
+      - name: 7. 编译 nRF52810 固件 (DCDC 与 LDO 双版本) 并注入 8 把密钥
+        env:
+          ADV_MS: ${{ inputs.adv_interval_ms || '1000' }}
+          ROT_SEC: ${{ inputs.rotation_interval_sec || '600' }}
+        run: |
+          if /tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc --version >/dev/null 2>&1; then
+            GNU_ROOT="/tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update/bin/"
+          else
+            GNU_ROOT="/usr/bin/"
+          fi
+          echo "Using GNU_INSTALL_ROOT=$GNU_ROOT"
+
+          cd /tmp/heystack/nrf52810/armgcc
+          make clean
+
+          # 注：heystack-nrf5x 中 ADVERTISING_INTERVAL=1000 (或默认 0) 均为 1000ms (1秒)
+          make nrf52810_xxaa-dcdc nrf52810_xxaa \
+            GNU_INSTALL_ROOT="$GNU_ROOT" \
+            MAX_KEYS=8 \
+            KEY_ROTATION_INTERVAL="$ROT_SEC" \
+            ADVERTISING_INTERVAL="$ADV_MS" \
+            HAS_BATTERY=1 \
+            HAS_DEBUG=0
+
+          SD_HEX=$(find /tmp/heystack/nrf-sdk/nRF5_SDK_15.3.0_59ac345/components/softdevice/s112/hex -name "s112_nrf52_*.hex" | head -n 1)
+          if [ -z "$SD_HEX" ]; then
+            echo "❌ 未找到 S112 SoftDevice HEX 文件"
+            exit 1
+          fi
+          echo "Found SoftDevice: $SD_HEX"
+
+          mkdir -p /tmp/dist
+          cp /tmp/cat01_keys/CAT01_8_NRF_keyfile /tmp/dist/
+          cp /tmp/cat01_keys/CAT01_MAC_LIST.txt /tmp/dist/
+
+          python3 - "$SD_HEX" "$GNU_ROOT" << 'PYEOF'
+          import sys, subprocess, pathlib
+
+          sd_hex = sys.argv[1]
+          gnu_root = sys.argv[2]
+          objcopy = str(pathlib.Path(gnu_root) / "arm-none-eabi-objcopy")
+
+          key_bytes = pathlib.Path("/tmp/cat01_keys/cat01_raw_224.bin").read_bytes()
+          marker = b"OFFLINEFINDINGPUBLICKEYHERE!"
+          assert len(key_bytes) == 224 and len(marker) == 28
+
+          build_dir = pathlib.Path("/tmp/heystack/nrf52810/armgcc/_build")
+          out_files = sorted(build_dir.rglob("*.out"))
+          if not out_files:
+              raise SystemExit("❌ _build 目录下未找到编译产出的 .out 文件")
+
+          for elf_path in out_files:
+              variant = elf_path.stem  # nrf52810_xxaa-dcdc 或 nrf52810_xxaa
+              data = bytearray(elf_path.read_bytes())
+              pos = data.find(marker)
+              if pos < 0:
+                  raise SystemExit(f"❌ 在 {elf_path.name} 中未找到公钥占位符 OFFLINEFINDINGPUBLICKEYHERE!")
+              if data.find(marker, pos + 1) >= 0:
+                  raise SystemExit(f"❌ 在 {elf_path.name} 中发现多处重复占位符，终止注入")
+
+              # 将 8 把 28 字节公钥 (共 224 字节) 原位写入 public_key[8][28] 数组
+              data[pos : pos + len(key_bytes)] = key_bytes
+              patched_elf = elf_path.with_name(f"{variant}_patched.out")
+              patched_elf.write_bytes(data)
+
+              app_hex = pathlib.Path(f"/tmp/{variant}_app_patched.hex")
+              subprocess.run([objcopy, "-O", "ihex", str(patched_elf), str(app_hex)], check=True)
+
+              full_hex = pathlib.Path(f"/tmp/dist/CAT01_heystack_{variant}_full.hex")
+              full_bin = pathlib.Path(f"/tmp/dist/CAT01_heystack_{variant}_full.bin")
+
+              # 合并 S112 协议栈与已打入 8 把密钥的应用固件，输出 Programmer 直接可刷的完整 HEX
+              subprocess.run([
+                  "srec_cat", sd_hex, "-Intel", str(app_hex), "-Intel",
+                  "-o", str(full_hex), "-Intel", "-Line_Length=44"
+              ], check=True)
+
+              subprocess.run([
+                  "srec_cat", str(full_hex), "-Intel",
+                  "-fill", "0xFF", "-within", str(full_hex), "-Intel",
+                  "-o", str(full_bin), "-Binary"
+              ], check=True)
+
+              # 最终闭环校验：确保合并后的固件内完整包含连续 8 把公钥且无残留占位符
+              merged_bin = full_bin.read_bytes()
+              assert key_bytes in merged_bin, f"❌ 校验失败：{full_hex.name} 中未检出完整 8 把密钥"
+              assert marker not in merged_bin, f"❌ 校验失败：{full_hex.name} 仍残留默认占位符"
+              print(f"✅ 构建并校验通过: {full_hex.name} ({full_bin.stat().st_size} bytes)")
+          PYEOF
+
+      - name: 8. 打包上传可烧录固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAT01-heystack-nrf52810-8keys-${{ inputs.adv_interval_ms }}ms-${{ inputs.rotation_interval_sec }}s
+          path: /tmp/dist/*
+          if-no-files-found: error
