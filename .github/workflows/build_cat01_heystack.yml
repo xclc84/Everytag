@@ -1,8 +1,12 @@
-name: Build CAT01 HeyStack-nRF52810 (P0.10 LED)
+name: Build HeyStack-nRF52810 Multi-Beacon (P0.10 LED)
 
 on:
   workflow_dispatch:
     inputs:
+      beacon_id:
+        description: "要编译的信标编号 (填 CAT01 或 CAT02，自动匹配同名 Secret 或 .keys 文件)"
+        required: true
+        default: "CAT02"
       enable_led:
         description: "指示灯总开关 (1=开启每3秒闪1下+切密钥闪3下；后期稳定填 0 即可彻底关闭)"
         required: true
@@ -79,9 +83,13 @@ jobs:
             ln -sfn /tmp/nrf-sdk-cache/gcc-arm-none-eabi-6-2017-q2-update /tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update
           fi
 
-      - name: 5. 解析 CAT01 八把公钥并按需向根目录 main.c 注入 P0.10 指示灯
+      - name: 5. 解析指定信标八把公钥并按需注入 P0.10 指示灯
         env:
+          BEACON_ID: ${{ inputs.beacon_id || 'CAT02' }}
           CAT01_KEYS_SECRET: ${{ secrets.CAT01_KEYS }}
+          CAT02_KEYS_SECRET: ${{ secrets.CAT02_KEYS }}
+          CAT03_KEYS_SECRET: ${{ secrets.CAT03_KEYS }}
+          CAT04_KEYS_SECRET: ${{ secrets.CAT04_KEYS }}
           WORKSPACE_DIR: ${{ github.workspace }}
           ENABLE_LED: ${{ inputs.enable_led || '1' }}
           LED_BLINK_MS: ${{ inputs.led_blink_ms || '3000' }}
@@ -91,13 +99,17 @@ jobs:
           python3 - << 'PYEOF'
           import os, re, base64, pathlib
 
-          raw_text = os.environ.get("CAT01_KEYS_SECRET", "").strip()
+          bid = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("BEACON_ID", "CAT02").strip().upper()) or "CAT02"
+          raw_text = os.environ.get(f"{bid}_KEYS_SECRET", "").strip()
           ws = pathlib.Path(os.environ["WORKSPACE_DIR"])
           if not raw_text:
-              all_f = list(ws.rglob("CAT01_ALL.keys"))
+              all_f = list(ws.rglob(f"{bid}_ALL.keys"))
               raw_text = all_f[0].read_text(errors="ignore") if all_f else "\n".join(
-                  p.read_text(errors="ignore") for p in sorted(ws.rglob("CAT01_0*.keys"))
+                  p.read_text(errors="ignore") for p in sorted(ws.rglob(f"{bid}_0*.keys"))
               )
+          if not raw_text:
+              raise SystemExit(f"❌ 未找到 {bid}_KEYS Secret 或 {bid}_ALL.keys 文件！")
+
           pub_keys = []
           for b64 in re.findall(r"Advertisement\s+key:\s*([A-Za-z0-9+/=]+)", raw_text):
               raw = base64.b64decode(b64)
@@ -106,11 +118,12 @@ jobs:
           if len(pub_keys) != 8:
               raise SystemExit(f"❌ 解析出 {len(pub_keys)} 把公钥，期望严格为 8 把！")
 
-          out_dir = pathlib.Path("/tmp/cat01_keys")
+          out_dir = pathlib.Path("/tmp/beacon_keys")
           out_dir.mkdir(parents=True, exist_ok=True)
-          (out_dir / "cat01_raw_224.bin").write_bytes(b"".join(pub_keys))
+          (out_dir / "raw_224.bin").write_bytes(b"".join(pub_keys))
           macs = [":".join(f"{x:02X}" for x in [(k[0] & 0x3F) | 0xC0, *k[1:6]]) for k in pub_keys]
-          (out_dir / "CAT01_MAC_LIST.txt").write_text(",".join(macs) + "\n")
+          (out_dir / f"{bid}_MAC_LIST.txt").write_text(",".join(macs) + "\n")
+          print(f"✅ 已加载 {bid} 八把公钥，对应轮换 MAC: {','.join(macs)}")
 
           if os.environ.get("ENABLE_LED", "1").strip() != "1":
               print("ℹ️ enable_led=0：跳过闪灯注入，编译纯无灯省电版")
@@ -134,7 +147,7 @@ jobs:
           on_reg, off_reg = ("OUTCLR", "OUTSET") if os.environ.get("LED_POLARITY", "high").lower() == "low" else ("OUTSET", "OUTCLR")
 
           led_fn = f"""
-          /* === CAT01 P0.{pin} LED Indicator === */
+          /* === {bid} P0.{pin} LED Indicator === */
           #include "nrf.h"
           static uint8_t m_cat01_led_ready = 0U;
           static void cat01_delay_ms(uint32_t ms) {{
@@ -173,7 +186,7 @@ jobs:
               rm = re.search(r"\bnrf_drv_rtc_t\s+([A-Za-z_]\w*)", m_src)
               rv = rm.group(1) if rm else "rtc"
               drv = f"""static void cat01_led_rearm(void) {{
-              uint32_t st = (32768UL * {blink_ms}UL) / ((NRF_RTC1->PRESCALER + 1UL) * 1000UL);
+              uint32_t st = (32768UL * {blink_ms}UL) / (({rv}.p_reg->PRESCALER + 1UL) * 1000UL);
               (void)nrf_drv_rtc_cc_set(&{rv}, 3, (nrf_drv_rtc_counter_get(&{rv}) + (st ? st : 2U)) & 0xFFFFFFUL, true);
           }}
           static void cat01_led_start(void) {{
@@ -216,6 +229,7 @@ jobs:
 
       - name: 6. 编译固件并合并 S112 协议栈与 8 把密钥
         env:
+          BEACON_ID: ${{ inputs.beacon_id || 'CAT02' }}
           ADV_MS: ${{ inputs.adv_interval_ms || '1000' }}
           ROT_SEC: ${{ inputs.rotation_interval_sec || '60' }}
         run: |
@@ -237,13 +251,14 @@ jobs:
 
           SD_HEX=$(find /tmp/heystack/nrf-sdk/nRF5_SDK_15.3.0_59ac345/components/softdevice/s112/hex -name "s112_nrf52_*.hex" | head -n 1)
           mkdir -p /tmp/dist
-          cp /tmp/cat01_keys/CAT01_MAC_LIST.txt /tmp/dist/
+          cp /tmp/beacon_keys/*_MAC_LIST.txt /tmp/dist/
 
           python3 - "$SD_HEX" "$GNU_ROOT" << 'PYEOF'
-          import sys, subprocess, pathlib
+          import os, re, sys, subprocess, pathlib
           sd_hex, gnu_root = sys.argv[1], sys.argv[2]
+          bid = re.sub(r"[^A-Za-z0-9_-]", "", os.environ.get("BEACON_ID", "CAT02").strip().upper()) or "CAT02"
           objcopy = str(pathlib.Path(gnu_root) / "arm-none-eabi-objcopy")
-          key_bytes = pathlib.Path("/tmp/cat01_keys/cat01_raw_224.bin").read_bytes()
+          key_bytes = pathlib.Path("/tmp/beacon_keys/raw_224.bin").read_bytes()
           marker = b"OFFLINEFINDINGPUBLICKEYHERE!"
 
           for elf in sorted(pathlib.Path("/tmp/heystack/nrf52810/armgcc/_build").rglob("*.out")):
@@ -256,7 +271,7 @@ jobs:
               p_elf.write_bytes(data)
 
               app_hex = pathlib.Path(f"/tmp/{elf.stem}_app.hex")
-              full_hex = pathlib.Path(f"/tmp/dist/CAT01_heystack_{elf.stem}_full.hex")
+              full_hex = pathlib.Path(f"/tmp/dist/{bid}_heystack_{elf.stem}_full.hex")
               subprocess.run([objcopy, "-O", "ihex", str(p_elf), str(app_hex)], check=True)
               subprocess.run(["srec_cat", sd_hex, "-Intel", str(app_hex), "-Intel", "-o", str(full_hex), "-Intel", "-Line_Length=44"], check=True)
               print(f"✅ 已输出完整可烧录固件: {full_hex.name}")
@@ -265,6 +280,6 @@ jobs:
       - name: 7. 打包上传可烧录固件
         uses: actions/upload-artifact@v4
         with:
-          name: CAT01-heystack-led${{ inputs.enable_led }}-${{ inputs.rotation_interval_sec }}s
+          name: ${{ inputs.beacon_id }}-heystack-led${{ inputs.enable_led }}-${{ inputs.rotation_interval_sec }}s
           path: /tmp/dist/*
           if-no-files-found: error
