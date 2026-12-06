@@ -7,10 +7,6 @@ on:
         description: "指示灯总开关 (1=开启每3秒闪1下+切密钥闪3下；后期稳定选 0 即可彻底关闭)"
         required: true
         default: "1"
-        type: choice
-        options:
-          - "1"
-          - "0"
       led_blink_ms:
         description: "日常心跳闪烁间隔 (毫秒，默认 3000 = 3秒闪一下)"
         required: true
@@ -18,16 +14,11 @@ on:
       led_pins:
         description: "LED 引脚号 P0.x (可填单脚如 17，不确定可填常见脚 13,14,15,17,18 或 4,5,6,8,12)"
         required: true
-        default: "13,14,15,17,18"
+        default: "10"
       led_polarity:
         description: "LED 极性 (auto=自动兼容共阳/共阴且高阻零漏电, low=低电平亮, high=高电平亮)"
         required: true
-        default: "auto"
-        type: choice
-        options:
-          - "auto"
-          - "low"
-          - "high"
+        default: "high"
       adv_interval_ms:
         description: "蓝牙广播间隔 (毫秒，默认 1000 = 1秒)"
         required: true
@@ -143,14 +134,14 @@ jobs:
           (out_dir / "CAT01_MAC_LIST.txt").write_text(",".join(derived_macs) + "\n", encoding="utf-8")
           PYEOF
 
-      - name: 7. 注入 S112 防死机补丁与可选 LED 逻辑并编译
+      - name: 7. 注入 S112 保护补丁与可选 P0.10 指示灯逻辑并编译
         env:
           ADV_MS: ${{ inputs.adv_interval_ms || '1000' }}
           ROT_SEC: ${{ inputs.rotation_interval_sec || '60' }}
           ENABLE_LED: ${{ inputs.enable_led || '1' }}
           LED_BLINK_MS: ${{ inputs.led_blink_ms || '3000' }}
-          LED_PINS: ${{ inputs.led_pins || '13,14,15,17,18' }}
-          LED_POLARITY: ${{ inputs.led_polarity || 'auto' }}
+          LED_PINS: ${{ inputs.led_pins || '10' }}
+          LED_POLARITY: ${{ inputs.led_polarity || 'high' }}
         run: |
           if /tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update/bin/arm-none-eabi-gcc --version >/dev/null 2>&1; then
             GNU_ROOT="/tmp/heystack/nrf-sdk/gcc-arm-none-eabi-6-2017-q2-update/bin/"
@@ -163,17 +154,17 @@ jobs:
 
           base_dir = pathlib.Path("/tmp/heystack/nrf52810")
           enable_led = os.environ.get("ENABLE_LED", "1").strip()
-          led_pins_str = os.environ.get("LED_PINS", "13,14,15,17,18")
+          led_pins_str = os.environ.get("LED_PINS", "10")
           led_blink_ms = os.environ.get("LED_BLINK_MS", "3000")
-          led_polarity = os.environ.get("LED_POLARITY", "auto")
+          led_polarity = os.environ.get("LED_POLARITY", "high").strip()
 
-          # 1) 扩容 sdk_config.h 定时器操作队列，确保心跳灯与轮换定时器并发稳定
+          # 1) 扩容 sdk_config.h 定时器操作队列
           for sdk_cfg in base_dir.rglob("sdk_config.h"):
               txt = sdk_cfg.read_text(encoding="utf-8", errors="ignore")
               txt = re.sub(r"(#define\s+APP_TIMER_OP_QUEUE_SIZE\s+)\d+", r"\g<1>10", txt)
               sdk_cfg.write_text(txt, encoding="utf-8")
 
-          # 2) 修复 S112 切密钥死机：改蓝牙地址或重配广播集之前先安全停止当前广播
+          # 2) 修复 S112 切密钥状态冲突：改地址或重配广播前先停广播
           ble_c = base_dir / "ble_stack.c"
           src = ble_c.read_text(encoding="utf-8")
           m_call = re.search(r"sd_ble_gap_adv_start\s*\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,", src)
@@ -200,7 +191,7 @@ jobs:
               src
           )
           ble_c.write_text(src, encoding="utf-8")
-          print("✅ S112 切密钥防死机补丁已写入 ble_stack.c")
+          print("✅ S112 切密钥保护补丁已写入 ble_stack.c")
 
           # 3) 按 enable_led 开关决定是否注入指示灯代码
           if enable_led != "1":
@@ -208,32 +199,30 @@ jobs:
               raise SystemExit(0)
 
           raw_pins = [int(x) for x in re.findall(r"\d+", led_pins_str)]
-          safe_pins = []
-          for p in raw_pins:
-              if 2 <= p <= 31 and p != 21 and p not in safe_pins:
-                  safe_pins.append(p)
+          safe_pins = [p for p in raw_pins if 2 <= p <= 31 and p != 21]
           if not safe_pins:
-              safe_pins = [17]
+              safe_pins = [10]
+          safe_pins = list(dict.fromkeys(safe_pins))
 
           nums = re.findall(r"\d+", led_blink_ms)
           blink_ms = max(500, int(nums[0])) if nums else 3000
-          pol_val = {"auto": 0, "low": 1, "high": 2}.get(led_polarity.lower(), 0)
+          pol_val = {"auto": 0, "low": 1, "high": 2}.get(led_polarity.lower(), 2)
           pins_c = ", ".join(f"{p}U" for p in safe_pins)
 
           main_c = base_dir / "main.c"
           m_src = main_c.read_text(encoding="utf-8")
-          need_timer_init = "0" if "app_timer_init" in m_src else "1"
+          uses_app_timer = ("app_timer.h" in m_src)
+          rtc_match = re.search(r"\bnrf_drv_rtc_t\s+([A-Za-z_][A-Za-z0-9_]*)", m_src)
+          rtc_var = rtc_match.group(1) if rtc_match else "rtc"
 
-          led_lines = [
+          common_led_c = [
               "",
               "/* === CAT01 Optional LED Indicator === */",
               '#include "nrf.h"',
-              '#include "app_timer.h"',
               f"#define CAT01_LED_BLINK_MS {blink_ms}U",
               f"#define CAT01_LED_POLARITY {pol_val}",
               f"static const uint8_t m_cat01_led_pins[] = {{ {pins_c} }};",
               "#define CAT01_LED_PIN_CNT (sizeof(m_cat01_led_pins) / sizeof(m_cat01_led_pins[0]))",
-              "APP_TIMER_DEF(m_cat01_led_timer_id);",
               "static uint8_t m_cat01_led_ready = 0U;",
               "",
               "static void cat01_delay_ms(uint32_t ms) {",
@@ -247,10 +236,10 @@ jobs:
               "        uint8_t p = m_cat01_led_pins[k];",
               "#if (CAT01_LED_POLARITY == 1)",
               "        NRF_P0->OUTSET = (1UL << p);",
-              "        NRF_P0->PIN_CNF[p] = 0x00000003UL;",
+              "        NRF_P0->PIN_CNF[p] = 0x00000303UL;",
               "#elif (CAT01_LED_POLARITY == 2)",
               "        NRF_P0->OUTCLR = (1UL << p);",
-              "        NRF_P0->PIN_CNF[p] = 0x00000003UL;",
+              "        NRF_P0->PIN_CNF[p] = 0x00000303UL;",
               "#else",
               "        NRF_P0->PIN_CNF[p] = 0x00000002UL;",
               "#endif",
@@ -259,7 +248,7 @@ jobs:
               "",
               "static void cat01_led_pulse_once(uint32_t on_ms) {",
               "    for (uint32_t k = 0U; k < CAT01_LED_PIN_CNT; k++) {",
-              "        NRF_P0->PIN_CNF[m_cat01_led_pins[k]] = 0x00000003UL;",
+              "        NRF_P0->PIN_CNF[m_cat01_led_pins[k]] = 0x00000303UL;",
               "    }",
               "#if (CAT01_LED_POLARITY == 1)",
               "    for (uint32_t k = 0U; k < CAT01_LED_PIN_CNT; k++) { NRF_P0->OUTCLR = (1UL << m_cat01_led_pins[k]); }",
@@ -278,4 +267,132 @@ jobs:
               "",
               "static void __attribute__((unused)) cat01_led_flash_n(uint8_t n, uint32_t on_ms, uint32_t gap_ms) {",
               "    for (uint8_t i = 0U; i < n; i++) {",
-              "
+              "        cat01_led_pulse_once(on_ms);",
+              "        if (i + 1U < n) { cat01_delay_ms(gap_ms); }",
+              "    }",
+              "}",
+          ]
+
+          if uses_app_timer:
+              need_init = "0" if "app_timer_init" in m_src else "1"
+              timer_c = [
+                  'APP_TIMER_DEF(m_cat01_led_timer_id);',
+                  'static void cat01_led_rearm(void) {}',
+                  'static void cat01_led_timer_handler(void * p_context) { (void)p_context; cat01_led_pulse_once(20U); }',
+                  'static void cat01_led_start(void) {',
+                  f'#if ({need_init} == 1)',
+                  '    (void)app_timer_init();',
+                  '#endif',
+                  '    cat01_led_off();',
+                  '    cat01_led_flash_n(2U, 35U, 100U);',
+                  '    m_cat01_led_ready = 1U;',
+                  '    uint32_t ticks = APP_TIMER_TICKS(CAT01_LED_BLINK_MS);',
+                  '    if (ticks < 8U) { ticks = 8U; }',
+                  '    (void)app_timer_create(&m_cat01_led_timer_id, APP_TIMER_MODE_REPEATED, cat01_led_timer_handler);',
+                  '    (void)app_timer_start(m_cat01_led_timer_id, ticks, NULL);',
+                  '}',
+                  '/* === End CAT01 Optional LED Indicator === */',
+                  ''
+              ]
+              includes = list(re.finditer(r"^[ \t]*#include\s+[^\n]+\n", m_src, flags=re.MULTILINE))
+              ins_pos = includes[-1].end() if includes else 0
+              m_src = m_src[:ins_pos] + "\n".join(common_led_c + timer_c) + m_src[ins_pos:]
+          else:
+              # 自动适配 nrf_drv_rtc (利用空闲的 COMPARE3 通道实现低功耗 3 秒唤醒闪灯)
+              rtc_c = [
+                  'static void cat01_led_rearm(void) {',
+                  '    uint32_t step = (32768UL * CAT01_LED_BLINK_MS) / ((NRF_RTC1->PRESCALER + 1UL) * 1000UL);',
+                  '    if (step < 2U) { step = 2U; }',
+                  f'    (void)nrf_drv_rtc_cc_set(&{rtc_var}, 3, (nrf_drv_rtc_counter_get(&{rtc_var}) + step) & 0xFFFFFFUL, true);',
+                  '}',
+                  'static void cat01_led_start(void) {',
+                  '    cat01_led_off();',
+                  '    cat01_led_flash_n(2U, 35U, 100U);',
+                  '    m_cat01_led_ready = 1U;',
+                  '    cat01_led_rearm();',
+                  '}',
+                  '/* === End CAT01 Optional LED Indicator === */',
+                  ''
+              ]
+              rtc_decl = re.search(rf"^[^\n]*\bnrf_drv_rtc_t\s+{re.escape(rtc_var)}\b[^\n]*;\s*\n", m_src, flags=re.MULTILINE)
+              ins_pos = rtc_decl.end() if rtc_decl else (list(re.finditer(r"^[ \t]*#include\s+[^\n]+\n", m_src, flags=re.MULTILINE))[-1].end())
+              m_src = m_src[:ins_pos] + "\n".join(common_led_c + rtc_c) + m_src[ins_pos:]
+
+              m_src = re.sub(
+                  r"(void\s+\w+\s*\(\s*nrf_drv_rtc_int_type_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{)",
+                  r"\1\n    if (\2 == NRF_DRV_RTC_INT_COMPARE3) { cat01_led_rearm(); cat01_led_pulse_once(20U); return; }",
+                  m_src, count=1
+              )
+
+          # 在独立语句行首挂载密钥轮换连闪 3 下（避免破坏赋值表达式）
+          m_src = re.sub(
+              r"^([ \t]*)(start_advertisement\s*\([^;]+;)",
+              r"\1if (m_cat01_led_ready) { cat01_led_flash_n(3U, 25U, 70U); cat01_led_rearm(); }\n\1\2",
+              m_src, count=1, flags=re.MULTILINE
+          )
+
+          main_match = re.search(r"\bint\s+main\s*\([^)]*\)\s*\{", m_src)
+          if not main_match:
+              raise SystemExit("❌ main.c 中未找到 int main()")
+          after_main = m_src[main_match.end():]
+          loop_match = re.search(r"([ \t]*)(?:for\s*\(\s*;\s*\)|for\s*\(\s*;\s*;\s*\)|while\s*\(\s*(?:1|true)\s*\))", after_main)
+          if not loop_match:
+              raise SystemExit("❌ main() 中未找到主循环")
+          loop_abs = main_match.end() + loop_match.start()
+          m_src = m_src[:loop_abs] + f"{loop_match.group(1)}cat01_led_start();\n" + m_src[loop_abs:]
+
+          main_c.write_text(m_src, encoding="utf-8")
+          print(f"✅ 已启用 LED 指示灯: P0.{safe_pins}, 极性={led_polarity}, 每 {blink_ms}ms 闪1下, 切密钥连闪3下")
+          PYEOF
+
+          cd /tmp/heystack/nrf52810/armgcc
+          make clean
+          make nrf52810_xxaa-dcdc nrf52810_xxaa \
+            GNU_INSTALL_ROOT="$GNU_ROOT" \
+            MAX_KEYS=8 \
+            KEY_ROTATION_INTERVAL="$ROT_SEC" \
+            ADVERTISING_INTERVAL="$ADV_MS" \
+            HAS_BATTERY=0 \
+            HAS_DEBUG=0
+
+          SD_HEX=$(find /tmp/heystack/nrf-sdk/nRF5_SDK_15.3.0_59ac345/components/softdevice/s112/hex -name "s112_nrf52_*.hex" | head -n 1)
+          mkdir -p /tmp/dist
+          cp /tmp/cat01_keys/CAT01_8_NRF_keyfile /tmp/dist/
+          cp /tmp/cat01_keys/CAT01_MAC_LIST.txt /tmp/dist/
+
+          python3 - "$SD_HEX" "$GNU_ROOT" << 'PYEOF'
+          import sys, subprocess, pathlib
+
+          sd_hex, gnu_root = sys.argv[1], sys.argv[2]
+          objcopy = str(pathlib.Path(gnu_root) / "arm-none-eabi-objcopy")
+          key_bytes = pathlib.Path("/tmp/cat01_keys/cat01_raw_224.bin").read_bytes()
+          marker = b"OFFLINEFINDINGPUBLICKEYHERE!"
+
+          build_dir = pathlib.Path("/tmp/heystack/nrf52810/armgcc/_build")
+          for elf_path in sorted(build_dir.rglob("*.out")):
+              variant = elf_path.stem
+              data = bytearray(elf_path.read_bytes())
+              pos = data.find(marker)
+              if pos < 0:
+                  raise SystemExit(f"❌ 未找到公钥占位符: {elf_path.name}")
+              data[pos : pos + len(key_bytes)] = key_bytes
+              patched_elf = elf_path.with_name(f"{variant}_patched.out")
+              patched_elf.write_bytes(data)
+
+              app_hex = pathlib.Path(f"/tmp/{variant}_app_patched.hex")
+              subprocess.run([objcopy, "-O", "ihex", str(patched_elf), str(app_hex)], check=True)
+
+              full_hex = pathlib.Path(f"/tmp/dist/CAT01_heystack_{variant}_full.hex")
+              full_bin = pathlib.Path(f"/tmp/dist/CAT01_heystack_{variant}_full.bin")
+              subprocess.run(["srec_cat", sd_hex, "-Intel", str(app_hex), "-Intel", "-o", str(full_hex), "-Intel", "-Line_Length=44"], check=True)
+              subprocess.run(["srec_cat", str(full_hex), "-Intel", "-fill", "0xFF", "-within", str(full_hex), "-Intel", "-o", str(full_bin), "-Binary"], check=True)
+              assert key_bytes in full_bin.read_bytes()
+              print(f"✅ 构建并校验通过: {full_hex.name}")
+          PYEOF
+
+      - name: 8. 打包上传可烧录固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAT01-heystack-led${{ inputs.enable_led }}-${{ inputs.rotation_interval_sec }}s
+          path: /tmp/dist/*
+          if-no-files-found: error
